@@ -44,8 +44,6 @@ It’s still learning, but the idea is simple: ask it something about KJU, and i
 
 Here’s how the bot looks in action:  
 
-👉 *Replace these placeholders with your actual screenshots later!*  
-
 ![Screenshot 1](Chatbot001.png)  
 ![Screenshot 2](Chatbot01.png)  
 ![Screenshot 3](Chatbot02.png)  
