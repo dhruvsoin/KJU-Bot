@@ -54,6 +54,8 @@ def initialize_components():
         return client, faiss_index, structured_data, model
     except Exception as e:
         st.error(f"❌ Error initializing components: {str(e)}")
+        import traceback
+        st.error(f"Full traceback: {traceback.format_exc()}")
         st.stop()
 
 client, faiss_index, structured_data, model = initialize_components()
