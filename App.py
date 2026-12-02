@@ -1,19 +1,27 @@
 import faiss
-import json
+import re
 import numpy as np
+import pandas as pd
 import streamlit as st
 from groq import Groq
 from sentence_transformers import SentenceTransformer
 import os
+from pathlib import Path
 from dotenv import load_dotenv
-import time
 from streamlit_extras.add_vertical_space import add_vertical_space
-from streamlit_extras.colored_header import colored_header
-from datetime import datetime
+
+# Data paths (resolved relative to this file so the app runs from any working directory).
+# The FAISS index is built by embeddings.py from chunks.csv, one vector per CSV row,
+# so row i of chunks.csv is the text for vector i.
+BASE_DIR = Path(__file__).resolve().parent
+INDEX_PATH = BASE_DIR / "college_bot" / "vector_store" / "index.faiss"
+CHUNKS_PATH = BASE_DIR / "college_bot" / "dataset" / "chunks.csv"
 
 # Load environment variables
 load_dotenv()
 api_key = os.getenv("GROQ_API_KEY")
+# llama-3.3-70b-versatile was retired by Groq; override with GROQ_MODEL in .env if needed
+groq_model = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
 
 # Page configuration
 st.set_page_config(
@@ -42,23 +50,39 @@ if not api_key:
 @st.cache_resource
 def initialize_components():
     """Initialize and cache heavy components"""
+    missing = [str(p) for p in (INDEX_PATH, CHUNKS_PATH) if not p.exists()]
+    if missing:
+        st.error(
+            "❌ Required data files not found:\n\n"
+            + "\n".join(f"- `{p}`" for p in missing)
+            + "\n\nRun `structuring.py` and then `embeddings.py` to build them."
+        )
+        st.stop()
+
     try:
         client = Groq(api_key=api_key)
-        faiss_index = faiss.read_index("college_bot/vector_store/index.faiss")
-        
-        with open("college_bot/structured/raw_data.json", "r", encoding="utf-8") as f:
-            structured_data = json.load(f)
-        
+        faiss_index = faiss.read_index(str(INDEX_PATH))
+
+        # Same column and NaN handling as embeddings.py, so positions line up with the index
+        chunks = pd.read_csv(CHUNKS_PATH)["chunk_text"].fillna("").astype(str).tolist()
+
         model = SentenceTransformer("sentence-transformers/all-MiniLM-L6-v2")
-        
-        return client, faiss_index, structured_data, model
     except Exception as e:
         st.error(f"❌ Error initializing components: {str(e)}")
         import traceback
         st.error(f"Full traceback: {traceback.format_exc()}")
         st.stop()
 
-client, faiss_index, structured_data, model = initialize_components()
+    if faiss_index.ntotal != len(chunks):
+        st.error(
+            f"❌ The FAISS index has {faiss_index.ntotal} vectors but chunks.csv has {len(chunks)} rows. "
+            "Re-run `embeddings.py` to rebuild the index from the current chunks."
+        )
+        st.stop()
+
+    return client, faiss_index, chunks, model
+
+client, faiss_index, chunks, model = initialize_components()
 
 # Header Section - Clean and Professional
 st.markdown("""
@@ -84,27 +108,40 @@ def get_embedding(text):
 
 # FAISS Search
 def search_faiss(query_text, k=3):
-    """Convert query to embedding and search FAISS index."""
+    """Return the k closest distinct chunks for the query.
+
+    The scraped pages repeat shared site content, so chunks.csv has many identical
+    chunks. Fetch extra candidates and drop duplicates so the k slots hold k different passages.
+    """
     query_vector = np.array(get_embedding(query_text)).reshape(1, -1)
-    _, indices = faiss_index.search(query_vector, k)
-    return [structured_data[i] for i in indices[0] if 0 <= i < len(structured_data)]
+    _, indices = faiss_index.search(query_vector, k * 10)
+    results = []
+    for i in indices[0]:
+        if 0 <= i < len(chunks) and chunks[i].strip() and chunks[i] not in results:
+            results.append(chunks[i])
+            if len(results) == k:
+                break
+    return results
 
 # Response generation with structured prompts
 def generate_response(question):
     """Retrieve relevant text and generate response using Groq."""
     retrieved_chunks = search_faiss(question)
-    max_tokens = 4000
-    combined_text = " ".join([chunk['content'] for chunk in retrieved_chunks])[:max_tokens]
+    max_chars = 4000
+    combined_text = "\n\n".join(retrieved_chunks)[:max_chars]
     
     prompt = f"""
-    You are a professional and authoritative chatbot for Kristu Jayanti College, Autonomous (Bengaluru).  
+    You are a professional and authoritative chatbot for Kristu Jayanti University (KJU), Bengaluru.
+    The institution was formerly Kristu Jayanti College, Autonomous, and has since become a university.
+    The retrieved data may still use the old name "Kristu Jayanti College"; always refer to it as
+    Kristu Jayanti University in your answers.
     Your responses should be direct, informative, and strictly based on the retrieved data.  
     Use emojis sparingly and appropriately. Format your answers clearly with bullet points where needed.
     Be helpful, accurate, and maintain a professional tone throughout.
     """
     
     response = client.chat.completions.create(
-        model="llama-3.3-70b-versatile",
+        model=groq_model,
         messages=[
             {"role": "system", "content": prompt},
             {"role": "system", "content": combined_text},
@@ -117,8 +154,32 @@ def generate_response(question):
     
     return response.choices[0].message.content
 
-# Welcome message and suggestions (only show when no messages)
-if not st.session_state.messages:
+# Exit phrases only end the chat when they are the whole message,
+# so "thank you, but what about fees?" still gets answered.
+EXIT_PHRASES = {
+    "exit", "quit", "bye", "bye bye", "goodbye", "good bye",
+    "thank you", "thankyou", "thanks", "thank you bye", "thanks bye", "ok bye", "okay bye",
+}
+
+GOODBYE_MESSAGE = """Thank you for using KJU ChatBot!
+
+For more information, you can contact us at:
+- 📧 **Email:** info@kristujayanti.com
+- 🌐 **Website:** www.kristujayanti.com
+- 📞 **Phone:** +91 80 2846 0154
+
+Have a great day! 😊"""
+
+def is_exit_message(text):
+    normalized = re.sub(r"[^a-z ]+", " ", text.lower())
+    normalized = re.sub(r"\s+", " ", normalized).strip()
+    return normalized in EXIT_PHRASES
+
+# Chat input (Streamlit pins it to the bottom of the page wherever it is called)
+user_input = st.chat_input("Ask me anything about Kristu Jayanti University...")
+
+# Welcome message (only before the first question)
+if not st.session_state.messages and not user_input:
     st.markdown("""
     <div style="background-color: #f8fafc; padding: 2rem; border-radius: 8px; margin: 2rem 0; border-left: 4px solid #3b82f6;">
         <h3 style="color: #1f2937; margin-bottom: 1rem;">👋 Welcome to KJU ChatBot!</h3>
@@ -129,68 +190,34 @@ if not st.session_state.messages:
     </div>
     """, unsafe_allow_html=True)
 
-# Chat messages display - ChatGPT style
-if st.session_state.messages:
+# Chat messages display. st.chat_message + st.markdown renders the model's Markdown
+# (bullets, bold, links) and does not interpret raw HTML in user or model text.
+AVATARS = {"user": "🧑‍🎓", "assistant": "🤖"}
+
+if st.session_state.messages or user_input:
     st.markdown("---")
-    
-    for i, message in enumerate(st.session_state.messages):
-        if message["role"] == "user":
-            # User message - right aligned
-            st.markdown(f"""
-            <div style="display: flex; justify-content: flex-end; margin: 1rem 0;">
-                <div style="background-color: #3b82f6; color: white; padding: 1rem 1.5rem; border-radius: 18px; max-width: 70%; word-wrap: break-word;">
-                    {message["content"]}
-                </div>
-            </div>
-            """, unsafe_allow_html=True)
-        
-        else:
-            # Assistant message - left aligned
-            st.markdown(f"""
-            <div style="display: flex; justify-content: flex-start; margin: 1rem 0;">
-                <div style="background-color: #f1f5f9; color: #1f2937; padding: 1rem 1.5rem; border-radius: 18px; max-width: 85%; word-wrap: break-word; border: 1px solid #e2e8f0;">
-                    <div style="display: flex; align-items: center; margin-bottom: 0.5rem;">
-                        <span style="background-color: #3b82f6; color: white; border-radius: 50%; width: 24px; height: 24px; display: flex; align-items: center; justify-content: center; font-size: 12px; margin-right: 0.5rem;">🤖</span>
-                        <strong style="color: #3b82f6;">KJU Assistant</strong>
-                    </div>
-                    {message["content"]}
-                </div>
-            </div>
-            """, unsafe_allow_html=True)
 
-# Chat input
-user_input = st.chat_input("Ask me anything about Kristu Jayanti University...")
+for message in st.session_state.messages:
+    with st.chat_message(message["role"], avatar=AVATARS[message["role"]]):
+        st.markdown(message["content"])
 
+# Handle a new question: show it, then answer it in place (no rerun needed)
 if user_input:
-    # Add user message to session state
     st.session_state.messages.append({"role": "user", "content": user_input})
-    
-    # Check for exit keywords
-    exit_keywords = ["exit", "bye", "thank you", "thankyou", "goodbye"]
-    if any(keyword in user_input.lower() for keyword in exit_keywords):
-        bot_response = """Thank you for using KJU ChatBot! 
+    with st.chat_message("user", avatar=AVATARS["user"]):
+        st.markdown(user_input)
 
-For more information, you can contact us at:
-📧 *Email:* info@kristujayanti.com
-🌐 *Website:* www.kristujayanti.com
-📞 *Phone:* +91 80 2846 0154
-
-Have a great day! 😊"""
-        
-        st.session_state.messages.append({"role": "assistant", "content": bot_response})
-        st.rerun()
-    
-    else:
-        # Generate response
-        with st.spinner("Thinking..."):
-            try:
-                bot_response = generate_response(user_input)
-                st.session_state.messages.append({"role": "assistant", "content": bot_response})
-            except Exception as e:
-                error_response = f"I apologize, but I encountered an error while processing your request. Please try again or contact support if the issue persists.\n\nError details: {str(e)}"
-                st.session_state.messages.append({"role": "assistant", "content": error_response})
-        
-        st.rerun()
+    with st.chat_message("assistant", avatar=AVATARS["assistant"]):
+        if is_exit_message(user_input):
+            bot_response = GOODBYE_MESSAGE
+        else:
+            with st.spinner("Thinking..."):
+                try:
+                    bot_response = generate_response(user_input)
+                except Exception as e:
+                    bot_response = f"I apologize, but I encountered an error while processing your request. Please try again or contact support if the issue persists.\n\nError details: {str(e)}"
+        st.markdown(bot_response)
+    st.session_state.messages.append({"role": "assistant", "content": bot_response})
 
 # Footer
 add_vertical_space(3)
@@ -240,15 +267,3 @@ if st.session_state.messages:
     if st.button("🗑 Clear Conversation", help="Start a new conversation"):
         st.session_state.messages = []
         st.rerun()
-
-# Error handling for missing files
-try:
-    # Test if required files exist
-    if not os.path.exists("college_bot/vector_store/index.faiss"):
-        st.error("❌ FAISS index file not found. Please ensure 'college_bot/vector_store/index.faiss' exists.")
-    
-    if not os.path.exists("college_bot/structured/raw_data.json"):
-        st.error("❌ Data file not found. Please ensure 'college_bot/structured/raw_data.json' exists.")
-        
-except Exception as e:
-    st.error(f"❌ System error: {str(e)}")

@@ -43,8 +43,8 @@ dimension = embeddings.shape[1]
 index = faiss.IndexFlatL2(dimension)
 index.add(np.array(embeddings))
 
-# Ensure the output directory exists
-vector_store_dir = base_dir / "vector_store"
+# Ensure the output directory exists (App.py and Basic_UI.py read the index from here)
+vector_store_dir = base_dir / "college_bot" / "vector_store"
 vector_store_dir.mkdir(parents=True, exist_ok=True)
 output_path = vector_store_dir / "index.faiss"
 faiss.write_index(index, str(output_path))

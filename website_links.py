@@ -3,7 +3,7 @@ from bs4 import BeautifulSoup
 from urllib.parse import urljoin, urlparse
 import time
 
-# Base URL of the college website
+# Base URL of the university website
 base_url = "https://www.kristujayanti.edu.in/"
 
 # Set to keep track of visited links
